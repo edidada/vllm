@@ -1,0 +1,66 @@
+name: compiler-script
+on:
+  push:
+    branches: [ci/compiler-script]
+  workflow_dispatch:
+jobs:
+  compile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - name: Deps
+        run: |
+          sudo apt-get update -y >/dev/null 2>&1 || true
+          sudo apt-get install -y -q build-essential cmake ninja-build pkg-config gcc-multilib g++-multilib libc6-dev-i386 libssl-dev autoconf automake libtool bison flex unzip zip protobuf-compiler libelf-dev libglib2.0-dev libpixman-1-dev meson python3-dev libaio-dev libnuma-dev libseccomp-dev libcap-dev libibverbs-dev librdmacm-dev >/dev/null 2>&1 || true
+          sudo apt-get install -y -q pnpm >/dev/null 2>&1 || true
+      - name: Compile
+        run: |
+          set -o pipefail
+          KIND=""; DIR="."
+          [ -f pom.xml ] && KIND=maven
+          [ -z "$KIND" ] && { [ -f build.gradle ] || [ -f build.gradle.kts ]; } && KIND=gradle
+          [ -z "$KIND" ] && [ -f Cargo.toml ] && KIND=cargo
+          [ -z "$KIND" ] && [ -f go.mod ] && KIND=go
+          if [ -z "$KIND" ] && [ -f CMakeLists.txt ]; then
+            if { [ -f pyproject.toml ] || [ -f setup.py ]; } && [ ! -d llvm ] && [ ! -d mlir ]; then KIND=python; else KIND=cmake; fi
+          fi
+          [ -z "$KIND" ] && [ -f configure ] && KIND=meson
+          [ -z "$KIND" ] && [ -f package.json ] && KIND=node
+          [ -z "$KIND" ] && { [ -f pyproject.toml ] || [ -f setup.py ]; } && KIND=python
+          if [ -z "$KIND" ] && { [ -f Makefile ] || [ -f makefile ]; }; then
+            if [ -f Kconfig ] || [ -d arch ]; then KIND=kernel; else KIND=make; fi
+          fi
+          if [ -z "$KIND" ]; then
+            for d in backend frontend server core src app; do
+              [ -d "$d" ] || continue
+              if [ -f "$d/pom.xml" ] && [ -z "$KIND" ]; then KIND=maven; DIR="$d"; fi
+              if [ -f "$d/go.mod" ] && [ -z "$KIND" ]; then KIND=go; DIR="$d"; fi
+              if [ -f "$d/Cargo.toml" ] && [ -z "$KIND" ]; then KIND=cargo; DIR="$d"; fi
+            done
+          fi
+          if [ -z "$KIND" ]; then
+            for d in backend frontend server core src app; do
+              [ -d "$d" ] || continue
+              if [ -f "$d/package.json" ] && [ -z "$KIND" ]; then KIND=node; DIR="$d"; fi
+              if [ -f "$d/pyproject.toml" ] && [ -z "$KIND" ]; then KIND=python; DIR="$d"; fi
+            done
+          fi
+          echo "kind=$KIND dir=$DIR"
+          cd "$DIR"
+          case "$KIND" in
+            go) go env -w GOFLAGS=-mod=mod; go build ./... 2>&1 | tail -n 90 ;;
+            cargo) rustup default stable >/dev/null 2>&1 || true; cargo build --workspace 2>&1 | tail -n 90 ;;
+            maven) mvn -B -DskipTests install 2>&1 | tail -n 90 ;;
+            gradle) chmod +x gradlew 2>/dev/null || true; ./gradlew build -x test 2>&1 | tail -n 90 ;;
+            cmake) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -n 60; echo "configure-exit=$?" ;;
+            meson) ./configure --target-list=x86_64-softmmu 2>&1 | tail -n 40; echo "configure-exit=$?" ;;
+            node) if [ -f pnpm-lock.yaml ] || grep -q pnpm package.json 2>/dev/null; then (pnpm install --no-frozen-lockfile 2>&1 || npm install --no-audit --no-fund 2>&1) | tail -n 40; else (npm ci 2>&1 || npm install --no-audit --no-fund 2>&1) | tail -n 40; fi; npm run build --if-present 2>&1 | tail -n 90 ;;
+            python) python -m pip install --upgrade pip build wheel >/dev/null; (python -m build 2>&1 || python -m compileall -q . 2>&1) | tail -n 90 ;;
+            kernel) make defconfig 2>&1 | tail -n 20 || true; make -j2 prepare modules_prepare 2>&1 | tail -n 40 ;;
+            make) make -j2 2>&1 | tail -n 90 ;;
+            *) echo "no build system detected"; ls -la ;;
+          esac
